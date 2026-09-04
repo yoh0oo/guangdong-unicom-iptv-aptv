@@ -17,6 +17,8 @@ from .playlist import build_m3u, build_txt, rewrite_multicast_url
 
 
 LOGGER = logging.getLogger("iptv_source")
+IP_M3U_PATHS = {"/iptv.m3u", "/iptv-ip.m3u"}
+DOMAIN_M3U_PATH = "/iptv-domain.m3u"
 
 
 class PlaylistCache:
@@ -46,6 +48,14 @@ class PlaylistCache:
                 "refresh_interval": self.config.refresh_interval,
                 "deduplicate_channels": self.config.deduplicate_channels,
                 "udpxy_url": self.config.udpxy_url,
+                "udpxy_domain_url": self.config.udpxy_domain_url,
+                "m3u_endpoints": {
+                    "default": "/iptv.m3u",
+                    "ip": "/iptv-ip.m3u",
+                    "domain": (
+                        DOMAIN_M3U_PATH if self.config.udpxy_domain_url else None
+                    ),
+                },
             }
 
 
@@ -66,6 +76,7 @@ def create_handler(config: AppConfig, cache: PlaylistCache) -> type[BaseHTTPRequ
             parsed = urlsplit(self.path)
             params = parse_qs(parsed.query)
             refresh = params.get("refresh", ["0"])[0] in {"1", "true", "yes"}
+            m3u_variant = _m3u_variant_from_path(parsed.path)
 
             try:
                 if parsed.path in {"/", "/health"}:
@@ -81,10 +92,20 @@ def create_handler(config: AppConfig, cache: PlaylistCache) -> type[BaseHTTPRequ
                         ),
                         "text/plain; charset=utf-8",
                     )
-                elif parsed.path == "/iptv.m3u":
+                elif m3u_variant:
+                    if m3u_variant == "domain" and not config.udpxy_domain_url:
+                        self._send_json(
+                            {"error": "IPTV_UDPXY_DOMAIN_URL is not configured"},
+                            HTTPStatus.NOT_FOUND,
+                        )
+                        return
                     channels = cache.get_channels(refresh=refresh)
                     self._send_text(
-                        build_m3u(channels, config.udpxy_url, config.deduplicate_channels),
+                        build_m3u(
+                            channels,
+                            _m3u_udpxy_url(config, m3u_variant),
+                            config.deduplicate_channels,
+                        ),
                         "application/vnd.apple.mpegurl; charset=utf-8",
                     )
                 elif parsed.path == "/raw.json":
@@ -138,7 +159,9 @@ def serve(config: AppConfig) -> None:
     handler = create_handler(config, cache)
     httpd = ThreadingHTTPServer((config.bind_host, config.bind_port), handler)
     LOGGER.info("serving IPTV playlist on http://%s:%s", config.bind_host, config.bind_port)
-    LOGGER.info("APTV m3u endpoint: /iptv.m3u")
+    LOGGER.info("default/IP m3u endpoints: /iptv.m3u, /iptv-ip.m3u")
+    if config.udpxy_domain_url:
+        LOGGER.info("domain m3u endpoint: %s", DOMAIN_M3U_PATH)
     httpd.serve_forever()
 
 
@@ -161,10 +184,18 @@ def start_refresh_worker(cache: PlaylistCache, refresh_interval: int) -> None:
     LOGGER.info("background refresh interval: %s seconds", refresh_interval)
 
 
-def render_once(config: AppConfig, output_format: str) -> str:
+def render_once(
+    config: AppConfig,
+    output_format: str,
+    m3u_variant: str = "default",
+) -> str:
     channels = IPTVClient(config).fetch_channels()
     if output_format == "m3u":
-        return build_m3u(channels, config.udpxy_url, config.deduplicate_channels)
+        return build_m3u(
+            channels,
+            _m3u_udpxy_url(config, m3u_variant),
+            config.deduplicate_channels,
+        )
     return build_txt(
         channels,
         config.udpxy_url,
@@ -183,12 +214,18 @@ def main(argv: list[str] | None = None) -> int:
 
     once_parser = subparsers.add_parser("once", help="print a playlist once")
     once_parser.add_argument("--format", choices=("txt", "m3u"), default="m3u")
+    once_parser.add_argument(
+        "--variant",
+        choices=("default", "ip", "domain"),
+        default="default",
+        help="M3U address variant; default and ip use IPTV_UDPXY_URL",
+    )
 
     args = parser.parse_args(argv)
     config = AppConfig.from_env()
 
     if args.command == "once":
-        print(render_once(config, args.format), end="")
+        print(render_once(config, args.format, args.variant), end="")
         return 0
 
     if args.command in {None, "serve"}:
@@ -225,10 +262,29 @@ def _replace_config(config: AppConfig, **changes: Any) -> AppConfig:
         "refresh_interval": config.refresh_interval,
         "deduplicate_channels": config.deduplicate_channels,
         "udpxy_url": config.udpxy_url,
+        "udpxy_domain_url": config.udpxy_domain_url,
         "base_txt_path": config.base_txt_path,
     }
     values.update(changes)
     return AppConfig(**values)
+
+
+def _m3u_udpxy_url(config: AppConfig, variant: str) -> str | None:
+    if variant in {"default", "ip"}:
+        return config.udpxy_url
+    if variant == "domain":
+        if not config.udpxy_domain_url:
+            raise ValueError("IPTV_UDPXY_DOMAIN_URL is not configured")
+        return config.udpxy_domain_url
+    raise ValueError(f"unknown M3U variant: {variant}")
+
+
+def _m3u_variant_from_path(path: str) -> str | None:
+    if path in IP_M3U_PATHS:
+        return "ip"
+    if path == DOMAIN_M3U_PATH:
+        return "domain"
+    return None
 
 
 if __name__ == "__main__":

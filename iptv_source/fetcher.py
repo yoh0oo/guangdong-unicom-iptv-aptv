@@ -81,7 +81,12 @@ class IPTVClient:
                 continue
 
             code = str(item.get("channelcode") or "")
-            url = select_stream_url(item, prefer_multicast=bool(self.config.udpxy_url))
+            url = select_stream_url(
+                item,
+                prefer_multicast=bool(
+                    self.config.udpxy_url or self.config.udpxy_domain_url
+                ),
+            )
             meta = channel_meta.get(code)
             if not code or not url or not meta:
                 continue

@@ -24,6 +24,7 @@ class AppConfig:
     deduplicate_channels: bool = True
     udpxy_url: str | None = None
     base_txt_path: str | None = "base.txt"
+    udpxy_domain_url: str | None = None
 
     @classmethod
     def from_env(cls) -> "AppConfig":
@@ -38,6 +39,7 @@ class AppConfig:
             refresh_interval=int(os.getenv("IPTV_REFRESH_INTERVAL", "1800")),
             deduplicate_channels=_read_bool("IPTV_DEDUPLICATE_CHANNELS", True),
             udpxy_url=_read_udpxy_url(),
+            udpxy_domain_url=_read_udpxy_domain_url(),
             base_txt_path=os.getenv("IPTV_BASE_TXT", "base.txt"),
         )
 
@@ -77,17 +79,56 @@ def _read_udpxy_url() -> str | None:
     if not host:
         return None
 
-    port = os.getenv("IPTV_UDPXY_PORT", "4022")
-    if ":" in host:
+    host = host.strip()
+    if "://" in host:
         return _normalize_udpxy_url(host)
-    return _normalize_udpxy_url(f"{host}:{port}")
+
+    scheme = os.getenv("IPTV_UDPXY_SCHEME", "http").strip().lower()
+    if scheme not in {"http", "https"}:
+        raise ValueError("IPTV_UDPXY_SCHEME must be http or https")
+
+    port = os.getenv("IPTV_UDPXY_PORT", "4022")
+    authority = _host_with_port(host, port)
+    return _normalize_udpxy_url(f"{scheme}://{authority}")
 
 
-def _normalize_udpxy_url(value: str) -> str:
+def _read_udpxy_domain_url() -> str | None:
+    raw_url = os.getenv("IPTV_UDPXY_DOMAIN_URL")
+    if not raw_url:
+        return None
+    return _normalize_udpxy_url(raw_url, "IPTV_UDPXY_DOMAIN_URL")
+
+
+def _normalize_udpxy_url(
+    value: str,
+    setting_name: str = "IPTV_UDPXY_URL",
+) -> str:
     value = value.strip().rstrip("/")
-    if not value.startswith(("http://", "https://")):
+    if "://" not in value:
         value = f"http://{value}"
-    return value
+    parsed = urlsplit(value)
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+        raise ValueError(f"invalid {setting_name}: {value}")
+    try:
+        parsed.port
+    except ValueError as exc:
+        raise ValueError(f"invalid {setting_name}: {value}") from exc
+    if parsed.query or parsed.fragment:
+        raise ValueError(f"{setting_name} must not contain a query string or fragment")
+    return urlunsplit(
+        (parsed.scheme.lower(), parsed.netloc, parsed.path, "", "")
+    )
+
+
+def _host_with_port(host: str, port: str) -> str:
+    """Return a URL authority for an IPv4 address, IPv6 address, or domain."""
+    if host.startswith("["):
+        return host if "]:" in host else f"{host}:{port}"
+    if host.count(":") > 1:
+        return f"[{host}]:{port}"
+    if ":" in host:
+        return host
+    return f"{host}:{port}"
 
 
 def _read_bool(name: str, default: bool) -> bool:
